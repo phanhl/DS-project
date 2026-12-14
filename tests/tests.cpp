@@ -56,79 +56,6 @@ bool waitFor(const std::function<bool()>& condition, int timeoutMs = 5000) {
     return condition();
 }
 
-// N nodes + a load balancer on free ports.
-class Cluster {
-public:
-    // extraPeers: addresses every node also gossips with (e.g. a peer that never answers).
-    explicit Cluster(int n = 5, NodeConfig base = {}, std::vector<std::string> extraPeers = {})
-        : base_(std::move(base)), extraPeers_(std::move(extraPeers)) {
-        for (int i = 0; i < n; ++i) nodes_.push_back(makeNode(i, 0));
-        for (auto& node : nodes_) addrs_.push_back(node->address());
-        for (int i = 0; i < n; ++i) startNode(i);
-        lb_ = std::make_unique<LoadBalancer>(addrs_, 100);
-        std::string error;
-        CHECK(lb_->listen("127.0.0.1", 0, error));
-        lb_->start();
-        lbAddr_ = "127.0.0.1:" + std::to_string(lb_->port());
-    }
-
-    rpc::Reply lb(const std::string& method, const rpc::Strings& args = {}) { return rpc::Client(lbAddr_).call(method, args); }
-    rpc::Reply node(size_t i, const std::string& method, const rpc::Strings& args = {}) {
-        return rpc::Client(addrs_[i]).call(method, args);
-    }
-    bool has(size_t i, const std::string& key, const std::string& value) {
-        const rpc::Reply r = node(i, "get", {key});
-        return r.ok && r.values[0] == "1" && r.values[1] == value;
-    }
-    bool everywhere(const std::string& key, const std::string& value, size_t count = 0) {
-        for (size_t i = 0; i < (count ? count : addrs_.size()); ++i) {
-            if (!has(i, key, value)) return false;
-        }
-        return true;
-    }
-    bool converged() {
-        std::set<std::string> digests;
-        for (size_t i = 0; i < addrs_.size(); ++i) {
-            const rpc::Reply r = node(i, "stats");
-            if (!r.ok) return false;
-            digests.insert(r.values[3]);
-        }
-        return digests.size() == 1;
-    }
-    void stopNode(size_t i) { nodes_[i]->stop(); }
-    void restartNode(size_t i) { // a fresh, empty node on the same port
-        nodes_[i] = makeNode(static_cast<int>(i), nodes_[i]->port());
-        startNode(static_cast<int>(i));
-    }
-    size_t size() const { return addrs_.size(); }
-
-private:
-    std::unique_ptr<Node> makeNode(int i, uint16_t port) {
-        NodeConfig c = base_;
-        c.id = "n" + std::to_string(i + 1);
-        c.port = port;
-        auto node = std::make_unique<Node>(c);
-        std::string error;
-        CHECK(node->listen(error));
-        return node;
-    }
-    void startNode(int i) {
-        std::vector<std::string> peers = extraPeers_;
-        for (size_t j = 0; j < addrs_.size(); ++j) {
-            if (static_cast<int>(j) != i) peers.push_back(addrs_[j]);
-        }
-        nodes_[static_cast<size_t>(i)]->setPeers(peers);
-        nodes_[static_cast<size_t>(i)]->start();
-    }
-
-    NodeConfig base_;
-    std::vector<std::string> extraPeers_;
-    std::vector<std::unique_ptr<Node>> nodes_;
-    std::vector<std::string> addrs_;
-    std::unique_ptr<LoadBalancer> lb_;
-    std::string lbAddr_;
-};
-
 Entry entry(const std::string& value, uint64_t ts, const std::string& origin, bool deleted = false) {
     Entry e;
     e.value = value;
@@ -136,14 +63,6 @@ Entry entry(const std::string& value, uint64_t ts, const std::string& origin, bo
     e.origin = origin;
     e.deleted = deleted;
     return e;
-}
-
-NodeConfig config(int rounds, int gossipMs, int syncMs) {
-    NodeConfig c;
-    c.rounds = rounds;
-    c.gossipMs = gossipMs;
-    c.syncMs = syncMs;
-    return c;
 }
 
 // --- units ------------------------------------------------------------------------
@@ -154,10 +73,10 @@ TEST(fnv1a_reference_values) {
     CHECK(hex64(255) == "00000000000000ff");
 }
 
-TEST(bucket_in_range) {
+TEST(slot_in_range) {
     for (int i = 0; i < 1000; ++i) {
-        const int b = bucketOf("key:" + std::to_string(i));
-        CHECK(b >= 0 && b < kBuckets);
+        const int b = slotOf("key:" + std::to_string(i));
+        CHECK(b >= 0 && b < kTotalSlots);
     }
 }
 
@@ -176,13 +95,15 @@ TEST(rpc_frame_round_trip) {
 
 TEST(entry_wire_round_trip) {
     rpc::Strings wire;
-    appendEntry(wire, "k", entry("v", 1733000000123ULL, "n1"));
-    appendEntry(wire, "gone", entry("", 5, "n2", true));
+    auto value = entry("v", 1733000000123ULL, "n1");
+    value.writeEpoch = 7;
+    appendEntryV2(wire, "k", value);
+    appendEntryV2(wire, "gone", entry("", 5, "n2", true));
     std::string key;
     Entry e;
-    CHECK(readEntry(wire, 0, key, e) && key == "k" && e.value == "v" && e.ts == 1733000000123ULL && e.origin == "n1" && !e.deleted);
-    CHECK(readEntry(wire, kEntryFields, key, e) && key == "gone" && e.deleted);
-    CHECK(!readEntry(wire, 2 * kEntryFields, key, e));
+    CHECK(readEntryV2(wire, 0, key, e) && key == "k" && e.value == "v" && e.writeEpoch == 7 && e.ts == 1733000000123ULL && e.origin == "n1" && !e.deleted);
+    CHECK(readEntryV2(wire, kEntryV2Fields, key, e) && key == "gone" && e.deleted);
+    CHECK(!readEntryV2(wire, 2 * kEntryV2Fields, key, e));
 }
 
 TEST(last_writer_wins_order) {
@@ -210,122 +131,6 @@ TEST(clock_moves_past_seen_timestamps) {
     n.write("k", "mine", false); // happened after: must still win
     std::string v;
     CHECK(n.get("k", v) && v == "mine");
-}
-
-// --- cluster ----------------------------------------------------------------------
-
-TEST(put_get_delete_through_lb) {
-    Cluster c;
-    CHECK(c.lb("put", {"user:1", "alice"}).ok);
-    CHECK(waitFor([&] { return c.everywhere("user:1", "alice"); }));
-    const rpc::Reply r = c.lb("get", {"user:1"});
-    CHECK(r.ok && r.values[0] == "1" && r.values[1] == "alice");
-    CHECK(c.lb("delete", {"user:1"}).ok);
-    CHECK(waitFor([&] {
-        for (size_t i = 0; i < c.size(); ++i) {
-            if (c.node(i, "get", {"user:1"}).values[0] != "0") return false;
-        }
-        return true;
-    }));
-}
-
-TEST(lb_spreads_requests_over_nodes) {
-    Cluster c;
-    std::set<std::string> served;
-    for (int i = 0; i < 10; ++i) served.insert(c.lb("put", {"k" + std::to_string(i), "v"}).values.at(0));
-    CHECK(served == std::set<std::string>({"n1", "n2", "n3", "n4", "n5"}));
-}
-
-TEST(write_reaches_every_node_by_gossip) {
-    Cluster c(5, config(3, 100, 0)); // anti-entropy off: gossip only
-    CHECK(c.node(0, "put", {"k", "v"}).ok);
-    CHECK(waitFor([&] { return c.everywhere("k", "v"); }, 3000));
-}
-
-TEST(reads_can_be_stale) {
-    // Weak consistency: right after a write, the other nodes may not have it yet.
-    Cluster c(5, config(3, 1000, 0));
-    CHECK(c.node(0, "put", {"k", "v"}).ok);
-    CHECK(!c.everywhere("k", "v"));
-    CHECK(waitFor([&] { return c.everywhere("k", "v"); }, 5000));
-}
-
-TEST(concurrent_writes_converge_to_one_value) {
-    Cluster c;
-    for (size_t i = 0; i < c.size(); ++i) c.node(i, "put", {"k", "from-" + std::to_string(i)});
-    CHECK(waitFor([&] { return c.converged(); }));
-    std::set<std::string> values;
-    for (size_t i = 0; i < c.size(); ++i) values.insert(c.node(i, "get", {"k"}).values.at(1));
-    CHECK(values.size() == 1);
-}
-
-TEST(delete_wins_over_older_put) {
-    Cluster c;
-    c.node(0, "put", {"k", "v"});
-    CHECK(waitFor([&] { return c.converged(); }));
-    c.node(1, "delete", {"k"});
-    CHECK(waitFor([&] { return c.converged(); }));
-    for (size_t i = 0; i < c.size(); ++i) CHECK(c.node(i, "get", {"k"}).values.at(0) == "0");
-}
-
-TEST(lb_skips_a_dead_node) {
-    Cluster c;
-    c.stopNode(2);
-    for (int i = 0; i < 20; ++i) { // no request fails, none is served by n3
-        const rpc::Reply r = c.lb("put", {"k" + std::to_string(i), "v"});
-        CHECK(r.ok && r.values.at(0) != "n3");
-    }
-    CHECK(waitFor([&] { // "nodes" = address, up (1/0), address, up, ...
-        const rpc::Reply r = c.lb("nodes");
-        std::string ups;
-        for (size_t i = 1; r.ok && i < r.values.size(); i += 2) ups += r.values[i];
-        return ups == "11011";
-    }));
-}
-
-TEST(restarted_node_catches_up_by_anti_entropy) {
-    Cluster c(5, config(0, 100, 200)); // no gossip: only anti-entropy
-    for (int i = 0; i < 300; ++i) c.lb("put", {"k" + std::to_string(i), "v" + std::to_string(i)});
-    CHECK(waitFor([&] { return c.converged(); }, 10000));
-    c.stopNode(4);
-    c.lb("put", {"while-down", "x"});
-    c.restartNode(4);
-    CHECK(waitFor([&] { return c.converged(); }, 10000));
-    CHECK(c.node(4, "stats").values.at(1) == "301");
-}
-
-TEST(dead_peer_does_not_stop_gossip) {
-    Cluster c(5, config(3, 100, 0));
-    c.stopNode(4); // gossip to it fails, the others still get the update
-    c.node(0, "put", {"k", "v"});
-    CHECK(waitFor([&] { return c.everywhere("k", "v", 4); }, 3000));
-}
-
-// A frozen peer (SIGSTOP) accepts connections but never answers, so every
-// call to it waits for the timeout. Gossip must leave it out, or spreading
-// slows to about a second per write.
-TEST(frozen_peer_does_not_slow_gossip) {
-    rpc::Server silent; // listens, never accepts: connect works, no reply ever comes
-    std::string error;
-    CHECK(silent.listen("127.0.0.1", 0, error));
-    Cluster c(5, config(3, 100, 0), {"127.0.0.1:" + std::to_string(silent.port())});
-    const int64_t start = steadyMs();
-    for (int i = 0; i < 10; ++i) {
-        const std::string key = "k" + std::to_string(i);
-        c.node(static_cast<size_t>(i) % c.size(), "put", {key, "v"});
-        CHECK(waitFor([&] { return c.everywhere(key, "v"); }, 3000));
-    }
-    const int64_t elapsed = steadyMs() - start;
-    std::printf("(10 writes spread in %lld ms) ", static_cast<long long>(elapsed));
-    CHECK(elapsed < 5000); // about 10 x 1 s or more without the skip
-}
-
-TEST(rpc_errors_are_reported) {
-    Cluster c(5);
-    CHECK(!c.node(0, "nosuchmethod").ok);
-    CHECK(!c.node(0, "put", {"only-key"}).ok);
-    const rpc::Reply r = rpc::Client("127.0.0.1:1", 200).call("ping"); // nobody listens there
-    CHECK(!r.ok && r.ioError);
 }
 
 // --- dynamic sharding tests -------------------------------------------
@@ -360,7 +165,6 @@ public:
     std::unique_ptr<Node> makeNode(int idx, uint16_t port) {
         NodeConfig c = nc_;
         c.id = "n" + std::to_string(idx);
-        c.mode = ClusterMode::Dynamic;
         c.lb = lbAddr_;
         c.port = port;
         if (c.heartbeatMs == 250) c.heartbeatMs = 60;
@@ -460,6 +264,57 @@ private:
     std::map<int, std::string> addrs_;
     std::map<int, uint16_t> ports_;
 };
+
+TEST(put_get_delete_through_lb) {
+    DynamicCluster c;
+    CHECK(c.lb("put", {"user:1", "alice"}).ok);
+    CHECK(waitFor([&] { return c.converged(); }));
+    const auto r = c.lb("get", {"user:1"});
+    CHECK(r.ok && r.values.at(1) == "alice");
+    CHECK(c.lb("delete", {"user:1"}).ok);
+    CHECK(waitFor([&] { return c.converged(); }));
+    for (int i = 1; i <= 5; ++i) CHECK(c.node(i, "get", {"user:1"}).values.at(0) == "0");
+}
+
+TEST(gossip_reaches_only_assigned_replica) {
+    NodeConfig config;
+    config.syncMs = 0;
+    DynamicCluster c(5, {}, config);
+    CHECK(c.node(5, "put", {"user:3", "v"}).ok);
+    CHECK(waitFor([&] { return c.node(2, "local-get", {"user:3"}).values.at(1) == "v"; }));
+    for (int i = 3; i <= 5; ++i) {
+        CHECK(c.node(i, "local-get", {"user:3"}).values.at(0) == "0");
+        CHECK(c.node(i, "get", {"user:3"}).values.at(1) == "v");
+    }
+}
+
+TEST(concurrent_writes_converge_to_one_value) {
+    DynamicCluster c;
+    std::vector<std::thread> writers;
+    std::atomic<int> errors{0};
+    for (int i = 1; i <= 5; ++i) {
+        writers.emplace_back([&, i] {
+            if (!c.node(i, "put", {"user:3", "from-" + std::to_string(i)}).ok) ++errors;
+        });
+    }
+    for (auto& writer : writers) writer.join();
+    CHECK(errors == 0);
+    CHECK(waitFor([&] { return c.converged(); }));
+    const auto value = c.node(1, "local-get", {"user:3"}).values.at(1);
+    CHECK(value.find("from-") == 0);
+    for (int i = 1; i <= 5; ++i) CHECK(c.node(i, "get", {"user:3"}).values.at(1) == value);
+}
+
+TEST(rpc_errors_are_reported) {
+    DynamicCluster c;
+    CHECK(!c.node(1, "nosuchmethod").ok);
+    CHECK(!c.node(1, "put", {"only-key"}).ok);
+    CHECK(!c.node(3, "gossip", {"user:3", "wrong", "0", "1", "n1"}).ok);
+    CHECK(!c.node(3, "sync", {"0"}).ok);
+    CHECK(c.node(3, "local-get", {"user:3"}).values.at(0) == "0");
+    const auto r = rpc::Client("127.0.0.1:1", 200).call("ping");
+    CHECK(!r.ok && r.ioError);
+}
 
 TEST(t01_crc16_and_slot_map_coverage) {
     CHECK(crc16Xmodem("123456789") == 0x31C3);
@@ -648,6 +503,10 @@ TEST(t07_kill_n1_failover_repair_and_rebalance) {
         const rpc::Reply loc = c.lb("locate", {"user:3"});
         return loc.ok && loc.values[1] != "n1" && !loc.values[3].empty() && loc.values[7] == "ACTIVE";
     }, 8000));
+    CHECK(waitFor([&] {
+        const auto r = c.lb("get", {"user:3"});
+        return r.ok && r.values.at(1) == "Minh";
+    }));
     CHECK(waitFor([&] { return c.lb("put", {"user:3", "Lan"}).ok; }, 5000));
     const rpc::Reply g1 = c.lb("get", {"user:1"});
     CHECK(g1.ok && g1.values.size() >= 2 && g1.values[1] == "An");

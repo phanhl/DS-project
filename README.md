@@ -16,7 +16,7 @@ You'll need **CMake 3.16 or later**, a **C++17 compiler**, Make, and Bash. Run t
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
 
-./scripts/cluster.sh start 5 --mode dynamic --replicas 1
+./scripts/cluster.sh start 5
 ./build/kv status
 ```
 
@@ -62,6 +62,32 @@ For an interactive session, run `./build/kv`. Type `help` to list commands and `
 ./scripts/cluster.sh stop
 ```
 
+## Separate terminals or machines
+
+Build the same revision on each Linux machine using the two CMake commands above. Run each command below from the project directory in its own terminal. Start the load balancer first. Each process stays in the foreground until you press Ctrl+C.
+
+| Terminal | On one machine | Across a LAN with the LB at `192.168.1.10` |
+|---|---|---|
+| Load balancer | `./run lb 3` | `./run lb 3 192.168.1.10` |
+| Node 1 | `./run node 1` | `./run node 1 192.168.1.10` |
+| Node 2 | `./run node 2` | `./run node 2 192.168.1.10` |
+| Node 3 | `./run node 3` | `./run node 3 192.168.1.10` |
+| Interactive client | `./run kv` | `./run kv 192.168.1.10` |
+
+Replace `192.168.1.10` everywhere with the LB machine's LAN IPv4 address. This example waits for three data nodes before assigning slots. For five nodes, use `./run lb 5 192.168.1.10` and start nodes 1 through 5. Omitting the count starts the cluster as soon as two nodes join. Each additional node triggers rebalancing.
+
+The LB listens on TCP port 8000. Node `I` listens on port `8000 + I`. Use a trusted LAN where the LB, nodes and client can reach those addresses. Each node picks its own IP using `ip -4 route get`. On a machine with multiple interfaces or without the `ip` command, you can specify the node's IP last, for example `./run node 1 192.168.1.10 192.168.1.21`.
+
+In the client, run `status` and wait for `cluster: OK`, a nonzero map version and all nodes to be `READY`. Then try:
+
+```text
+put name Minh
+locate name
+get name
+```
+
+You can also run a single command such as `./run kv 192.168.1.10 status`. Keep the LB running throughout this session. The foreground launcher keeps coordinator state in memory and runs independently of `scripts/cluster.sh`.
+
 ## How routing works
 
 ```mermaid
@@ -74,7 +100,7 @@ flowchart LR
 
 In this example, the load balancer selects `n4`. That node computes `CRC16_XMODEM(key) % 16384`, looks up the slot owner, and forwards the write to `n1`. The response identifies the node that received the request as `via n4` and the node that handled it as `served n1`.
 
-| Command | Behavior in `dynamic` mode |
+| Command | Behavior |
 |---|---|
 | `put KEY VALUE` | The primary writes a new version and queues it for replication. |
 | `get KEY` | The primary or a ready replica reads from local memory. Other nodes forward the request to the primary. |
@@ -84,15 +110,15 @@ In this example, the load balancer selects `n4`. That node computes `CRC16_XMODE
 
 ## Cluster configuration
 
-Choose a configuration at startup. Run `./scripts/cluster.sh stop` before starting a new cluster on the same ports.
+GossipKV uses dynamic sharding for every cluster. By default, each key has one primary and one replica. Run `./scripts/cluster.sh stop` before starting a new cluster on the same ports.
 
-| Command | Data placement after replication |
-|---|---|
-| `./scripts/cluster.sh start 5 --mode dynamic --replicas 1` | Each key has one primary and one replica on two distinct nodes. |
-| `./scripts/cluster.sh start 5 --mode dynamic --replicas 2` | Each key has one primary and two replicas on three distinct nodes. |
-| `./scripts/cluster.sh start 5 --mode full` | Every node stores every key. This is the default if you omit `--mode`. |
+| Command                                     | Data placement after replication                                     |
+| ------------------------------------------- | -------------------------------------------------------------------- |
+| `./scripts/cluster.sh start 5`              | Each key has one primary and one replica on two distinct nodes.      |
+| `./scripts/cluster.sh start 5 --replicas 2` | Each key has one primary and two replicas on three distinct nodes.   |
+| `./scripts/cluster.sh start 5 --replicas 0` | Only the primary stores the key. Losing that process loses its data. |
 
-In `dynamic` mode, `--replicas R` sets the number of copies in addition to the primary. For `N` initial nodes, choose `0 ≤ R < N`. The target replication factor is `RF = R + 1`. Setting `R = 0` disables replication.
+`--replicas R` sets the number of copies in addition to the primary. For `N` initial nodes, choose `0 ≤ R < N`. The target replication factor is `RF = R + 1`. Setting `R = 0` disables replication.
 
 <details>
 <summary>Use a different port if port 8000 is busy</summary>
@@ -102,7 +128,7 @@ Run these commands in the same terminal so the cluster script uses the same dire
 ```bash
 export BASE_PORT=8300
 export RUN_DIR="$PWD/.cluster/8300"
-./scripts/cluster.sh start 5 --mode dynamic --replicas 1
+./scripts/cluster.sh start 5
 ./build/kv --port 8300 status
 ./scripts/cluster.sh stop
 unset BASE_PORT RUN_DIR
@@ -112,7 +138,7 @@ unset BASE_PORT RUN_DIR
 
 ## Managing a running cluster
 
-These examples assume a five-node cluster running in `dynamic` mode. The cluster script takes a **node number** such as `6`, while the client takes a **node ID** such as `n6`.
+These examples assume a five-node cluster. The cluster script takes a **node number** such as `6`, while the client takes a **node ID** such as `n6`.
 
 | Command | Action |
 |---|---|
@@ -120,7 +146,7 @@ These examples assume a five-node cluster running in `dynamic` mode. The cluster
 | `./scripts/cluster.sh leave 6` | Move data off `n6` before stopping it. |
 | `./scripts/cluster.sh pause 1` / `./scripts/cluster.sh resume 1` | Suspend or resume `n1` while preserving its memory. |
 | `./scripts/cluster.sh kill 1` / `./scripts/cluster.sh restart 1` | Stop `n1` abruptly or restart it with empty memory. |
-| `./scripts/cluster.sh restart-lb` | Validate coordinator metadata before stopping the dynamic load balancer, then restart it with the saved slot map. |
+| `./scripts/cluster.sh restart-lb` | Validate coordinator metadata before stopping the load balancer, then restart it with the saved slot map. |
 | `./build/kv status` | Show node health and per-node counts of primary and replica slots and keys. |
 | `./build/kv transfer-status` | Show active and recent slot migrations. |
 
@@ -129,7 +155,7 @@ A node can be `READY` while the cluster is still rebalancing. Use `transfer-stat
 <details>
 <summary>Try failover by pausing a primary</summary>
 
-Start with a fresh five-node cluster in `dynamic` mode with `--replicas 1`. Write a key and confirm that `n2` has received its copy.
+Start with a fresh five-node cluster with the default replica count. Write a key and confirm that `n2` has received its copy.
 
 ```bash
 ./build/kv put user:3 Minh
@@ -159,9 +185,10 @@ Failure detection and failover take a few seconds. Repeat `locate` until the slo
 The test suite starts its own nodes on localhost.
 
 ```bash
-./build/kv_tests                  # Run the full test suite
-./build/kv_tests t                # Run only the dynamic sharding tests
+./build/kv_tests                  # Run all tests
+./build/kv_tests t                # Run the numbered sharding scenarios
 bash tests/bench_cli.sh           # Check invalid durations and failed loads without a cluster
+bash tests/run_cli.sh             # Check separate terminal and LAN launch arguments
 bash tests/cluster_cli.sh         # Test failover, benchmarks, and LB restart on ports 29310–29315
 ./scripts/check.sh                # Run Release, ASan/UBSan, and TSan builds and tests
 ```
@@ -175,7 +202,7 @@ To measure throughput on a running cluster that uses the default port, load 10,0
 
 `kvbench load` requires a positive duration and a read fraction between 0 and 1. It exits with an error and skips CSV output if no request succeeds. For a partially successful run, check the reported error count.
 
-In dynamic mode, `kvbench stale` samples every replica and `kvbench propagation` measures the time until all replicas receive each write. Both commands need at least one replica. Missing copies, failed RPCs, and timeouts stop the measurement so incomplete runs do not appear as successful samples.
+`kvbench stale` samples every replica and `kvbench propagation` measures the time until all replicas receive each write. Both commands need at least one replica. Missing copies, failed RPCs, and timeouts stop the measurement so incomplete runs do not appear as successful samples.
 
 ## Limitations and troubleshooting
 

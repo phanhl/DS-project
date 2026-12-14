@@ -30,7 +30,10 @@ wait_for_output() {
     return 1
 }
 
-cluster start 5 --mode dynamic --replicas 1
+if cluster start 5 --mode full; then exit 1; fi
+test ! -e "$RUN_DIR/lb.pid"
+cluster start 5
+kv status | grep -F 'replicas=1 (RF=2)'
 kv put user:3 Minh
 wait_for_output Minh kv local-get n2 user:3
 cluster pause 1
@@ -46,7 +49,7 @@ wait_for_output 'cluster: OK' kv status
 wait_for_output '5 of 5 nodes READY' kv status
 cluster stop
 
-cluster start 5 --mode dynamic --replicas 0
+cluster start 5 --replicas 0
 kv put user:3 only-copy
 cluster pause 1
 wait_for_output 'state UNAVAILABLE' kv locate user:3

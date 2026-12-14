@@ -9,20 +9,6 @@
 
 namespace kv {
 
-const char* toString(ClusterMode m) { return m == ClusterMode::Dynamic ? "dynamic" : "full"; }
-
-bool parseMode(std::string_view s, ClusterMode& out) {
-    if (s == "full") {
-        out = ClusterMode::Full;
-        return true;
-    }
-    if (s == "dynamic") {
-        out = ClusterMode::Dynamic;
-        return true;
-    }
-    return false;
-}
-
 const char* toString(NodeState s) {
     switch (s) {
     case NodeState::Joining: return "JOINING";
@@ -75,22 +61,6 @@ uint64_t Entry::fingerprint(const std::string& key) const {
     std::string text = key + '\0' + std::to_string(writeEpoch) + '\0' + std::to_string(ts) + '\0' + origin + '\0';
     text += deleted ? std::string("\x01") : '\0' + value;
     return fnv1a(text);
-}
-
-void appendEntry(std::vector<std::string>& out, const std::string& key, const Entry& e) {
-    out.insert(out.end(), {key, e.value, e.deleted ? "1" : "0", std::to_string(e.ts), e.origin});
-}
-
-bool readEntry(const std::vector<std::string>& in, size_t at, std::string& key, Entry& e) {
-    long long ts = 0;
-    if (at + kEntryFields > in.size() || !parseInt(in[at + 3], ts) || ts < 0) return false;
-    key = in[at];
-    e.value = in[at + 1];
-    e.deleted = in[at + 2] == "1";
-    e.writeEpoch = 0;
-    e.ts = static_cast<uint64_t>(ts);
-    e.origin = in[at + 4];
-    return true;
 }
 
 void appendEntryV2(std::vector<std::string>& out, const std::string& key, const Entry& e) {

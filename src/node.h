@@ -1,10 +1,7 @@
 #pragma once
 // A data node.
 //
-// In ClusterMode::Full, every node keeps a full copy of the data and
-// replicates via epidemic gossip + 64-bucket anti-entropy.
-//
-// In ClusterMode::Dynamic, the keyspace is partitioned into 16,384 hash slots
+// The keyspace is partitioned into 16,384 hash slots
 // (CRC16-XMODEM % 16384) with configurable replication managed by
 // the coordinator inside the LB. Requests arriving at any node are handled
 // locally (if owner) or forwarded in 1 hop to the slot's primary. Writes are
@@ -33,11 +30,7 @@ struct NodeConfig {
     std::string id = "n1";
     std::string host = "127.0.0.1";
     uint16_t port = 0;            // 0 = any free port (tests)
-    std::vector<std::string> peers; // host:port of other nodes (full mode)
-    ClusterMode mode = ClusterMode::Full;
     std::string lb;               // coordinator/LB address (dynamic mode)
-    int replicas = 1;             // replicas besides primary (1 => RF=2)
-    int fanout = 2;               // peers each gossip round goes to (full mode)
     int rounds = 3;               // gossip rounds per rumor (0 = no gossip)
     int gossipMs = 100;
     int syncMs = 1000;            // anti-entropy interval (0 = off)
@@ -55,9 +48,6 @@ public:
     uint16_t port() const { return server_.port(); }
     std::string address() const { return config_.host + ":" + std::to_string(port()); }
     uint64_t incarnation() const { return incarnation_; }
-    void setPeers(std::vector<std::string> peers) { config_.peers = std::move(peers); } // before start()
-    void setCoordinator(std::string addr) { config_.lb = std::move(addr); }           // before start()
-
     // Local operations, also used directly by the tests.
     bool apply(const std::string& key, const Entry& entry); // true if newer than ours
     void write(const std::string& key, const std::string& value, bool deleted);
@@ -87,8 +77,6 @@ private:
     rpc::Reply handleOwnerForwarded(const std::string& method, const rpc::Strings& args);
     rpc::Reply handleMigrationRpc(const std::string& method, const rpc::Strings& args);
 
-    bool merge(const std::string& key, const Entry& entry); // apply() with mutex_ held
-    bool mergeBucket(int b, const std::string& key, const Entry& entry);
     bool mergeSlot(int slot, const std::string& key, const Entry& entry);
     uint64_t nextTs();
 
@@ -98,9 +86,7 @@ private:
     rpc::Reply applyLocalWrite(int slot, const std::string& key, const std::string& value, bool deleted,
                                uint64_t expectedEpoch, const std::string& reqId, const std::string& via);
 
-    void gossipRound(std::unordered_map<std::string, rpc::Client>& clients);
     void gossipDynamic(std::unordered_map<std::string, rpc::Client>& clients);
-    void syncRound(std::unordered_map<std::string, rpc::Client>& clients);
     void syncDynamic(std::unordered_map<std::string, rpc::Client>& clients);
     void heartbeatLoop();
     void loop(int intervalMs, void (Node::*round)(std::unordered_map<std::string, rpc::Client>&));
@@ -109,10 +95,8 @@ private:
     uint64_t incarnation_ = 0;
     rpc::Server server_;
     std::mutex mutex_; // guards state below; NEVER hold while calling an RPC
-    std::array<std::unordered_map<std::string, Entry>, kBuckets> data_;
-    std::array<uint64_t, kBuckets> digests_{}; // XOR of entry fingerprints per bucket (full mode)
-    std::vector<std::unordered_map<std::string, Entry>> slotData_; // size kTotalSlots in dynamic mode
-    std::vector<uint64_t> slotDigests_;                             // size kTotalSlots in dynamic mode
+    std::vector<std::unordered_map<std::string, Entry>> slotData_; // one per slot
+    std::vector<uint64_t> slotDigests_;                             // one per slot
     std::unordered_map<int, std::unordered_map<std::string, Entry>> quarantine_; // isolated data from old map
     long long live_ = 0;                       // keys that are not tombstones
     uint64_t clock_ = 0;                       // highest timestamp seen

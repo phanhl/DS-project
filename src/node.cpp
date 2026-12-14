@@ -9,11 +9,6 @@ namespace kv {
 
 namespace {
 
-std::mt19937_64& rng() {
-    thread_local std::mt19937_64 gen(std::random_device{}());
-    return gen;
-}
-
 uint64_t makeIncarnation() {
     std::random_device rd;
     const uint64_t r = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
@@ -31,28 +26,25 @@ rpc::Client& clientFor(std::unordered_map<std::string, rpc::Client>& clients, co
 
 } // namespace
 
-Node::Node(NodeConfig config) : config_(std::move(config)), incarnation_(makeIncarnation()) {
-    if (config_.mode == ClusterMode::Dynamic) {
-        slotData_.resize(kTotalSlots);
-        slotDigests_.assign(kTotalSlots, 0);
-    }
-}
+Node::Node(NodeConfig config)
+    : config_(std::move(config)), incarnation_(makeIncarnation()),
+      slotData_(kTotalSlots), slotDigests_(kTotalSlots) {}
 
 bool Node::listen(std::string& error) { return server_.listen(config_.host, config_.port, error); }
 
 void Node::start() {
     server_.start([this](const std::string& method, const rpc::Strings& args) { return handle(method, args); });
-    if (config_.mode == ClusterMode::Dynamic && !config_.lb.empty()) {
+    if (!config_.lb.empty()) {
         threads_.emplace_back([this] { heartbeatLoop(); });
     }
     if (config_.rounds > 0 && config_.gossipMs > 0) {
         threads_.emplace_back([this] {
-            loop(config_.gossipMs, config_.mode == ClusterMode::Dynamic ? &Node::gossipDynamic : &Node::gossipRound);
+            loop(config_.gossipMs, &Node::gossipDynamic);
         });
     }
     if (config_.syncMs > 0) {
         threads_.emplace_back([this] {
-            loop(config_.syncMs, config_.mode == ClusterMode::Dynamic ? &Node::syncDynamic : &Node::syncRound);
+            loop(config_.syncMs, &Node::syncDynamic);
         });
     }
 }
@@ -75,21 +67,6 @@ uint64_t Node::nextTs() {
     return clock_;
 }
 
-bool Node::mergeBucket(int b, const std::string& key, const Entry& entry) {
-    auto& bucket = data_[static_cast<size_t>(b)];
-    const auto it = bucket.find(key);
-    if (it != bucket.end()) {
-        if (!entry.newerThan(it->second)) return false;
-        digests_[static_cast<size_t>(b)] ^= it->second.fingerprint(key);
-        live_ -= !it->second.deleted;
-    }
-    digests_[static_cast<size_t>(b)] ^= entry.fingerprint(key);
-    live_ += !entry.deleted;
-    bucket[key] = entry;
-    clock_ = std::max(clock_, entry.ts);
-    return true;
-}
-
 bool Node::mergeSlot(int slot, const std::string& key, const Entry& entry) {
     auto& bucket = slotData_[static_cast<size_t>(slot)];
     const auto it = bucket.find(key);
@@ -105,14 +82,9 @@ bool Node::mergeSlot(int slot, const std::string& key, const Entry& entry) {
     return true;
 }
 
-bool Node::merge(const std::string& key, const Entry& entry) {
-    if (config_.mode == ClusterMode::Dynamic) return mergeSlot(slotOf(key), key, entry);
-    return mergeBucket(bucketOf(key), key, entry);
-}
-
 bool Node::apply(const std::string& key, const Entry& entry) {
     std::lock_guard<std::mutex> lock(mutex_);
-    return merge(key, entry);
+    return mergeSlot(slotOf(key), key, entry);
 }
 
 void Node::write(const std::string& key, const std::string& value, bool deleted) {
@@ -120,18 +92,16 @@ void Node::write(const std::string& key, const std::string& value, bool deleted)
     Entry e;
     e.value = deleted ? "" : value;
     e.deleted = deleted;
-    if (config_.mode == ClusterMode::Dynamic) e.writeEpoch = slotMap_.at(slotOf(key)).ownerEpoch;
+    e.writeEpoch = slotMap_.at(slotOf(key)).ownerEpoch;
     e.ts = nextTs();
     e.origin = config_.id;
-    merge(key, e);
+    mergeSlot(slotOf(key), key, e);
     if (config_.rounds > 0) rumors_[key] = config_.rounds;
 }
 
 bool Node::get(const std::string& key, std::string& value) {
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto& bucket = config_.mode == ClusterMode::Dynamic
-                             ? slotData_[static_cast<size_t>(slotOf(key))]
-                             : data_[static_cast<size_t>(bucketOf(key))];
+    const auto& bucket = slotData_[slotOf(key)];
     const auto it = bucket.find(key);
     if (it == bucket.end() || it->second.deleted) return false;
     value = it->second.value;
@@ -141,13 +111,9 @@ bool Node::get(const std::string& key, std::string& value) {
 std::string Node::digestHash() {
     std::lock_guard<std::mutex> lock(mutex_);
     std::string all;
-    if (config_.mode == ClusterMode::Dynamic) {
-        std::array<uint64_t, kBuckets> bdig{};
-        for (int s = 0; s < kTotalSlots; ++s) bdig[static_cast<size_t>(s % kBuckets)] ^= slotDigests_[static_cast<size_t>(s)];
-        for (uint64_t d : bdig) all += hex64(d);
-    } else {
-        for (uint64_t d : digests_) all += hex64(d);
-    }
+    std::array<uint64_t, kBuckets> bdig{};
+    for (int s = 0; s < kTotalSlots; ++s) bdig[s % kBuckets] ^= slotDigests_[s];
+    for (uint64_t d : bdig) all += hex64(d);
     return hex64(fnv1a(all));
 }
 
@@ -177,7 +143,7 @@ void Node::installSlotMapLocked(const SlotMap& next) {
     if (next.mapVersion < slotMap_.mapVersion) return;
     const bool versionChanged = next.mapVersion > slotMap_.mapVersion;
     slotMap_ = next;
-    if (!versionChanged || config_.mode != ClusterMode::Dynamic) return;
+    if (!versionChanged) return;
 
     // Quarantine data for slots we no longer own (unless slot is UNAVAILABLE or currently migrating).
     for (int s = 0; s < kTotalSlots; ++s) {
@@ -694,17 +660,9 @@ rpc::Reply Node::handleMigrationRpc(const std::string& method, const rpc::String
 // --- RPC methods ----------------------------------------------------------------
 
 rpc::Reply Node::handle(const std::string& method, const rpc::Strings& args) {
-    // Client API: full vs dynamic.
     if ((method == "get" && args.size() == 1) || (method == "put" && args.size() == 2) ||
         (method == "delete" && args.size() == 1)) {
-        if (config_.mode == ClusterMode::Dynamic) return handleDynamicClient(method, args);
-        if (method == "get") {
-            std::string value;
-            const bool found = get(args[0], value);
-            return rpc::Reply::success({found ? "1" : "0", value, config_.id});
-        }
-        write(args[0], method == "put" ? args[1] : "", method == "delete");
-        return rpc::Reply::success({config_.id});
+        return handleDynamicClient(method, args);
     }
 
     if (method == "owner-get" || method == "owner-put" || method == "owner-delete") {
@@ -720,7 +678,7 @@ rpc::Reply Node::handle(const std::string& method, const rpc::Strings& args) {
     if (method == "locate" && args.size() == 1) {
         const int slot = slotOf(args[0]);
         std::lock_guard<std::mutex> lock(mutex_);
-        if (config_.mode == ClusterMode::Full || slotMap_.mapVersion == 0) {
+        if (slotMap_.mapVersion == 0) {
             return rpc::Reply::failure("no dynamic slot map");
         }
         return rpc::Reply::success(slotMap_.locate(slot));
@@ -730,22 +688,10 @@ rpc::Reply Node::handle(const std::string& method, const rpc::Strings& args) {
         const std::string& key = args[0];
         const int slot = slotOf(key);
         std::lock_guard<std::mutex> lock(mutex_);
-        std::string role = "full";
-        uint64_t epoch = 0;
-        if (config_.mode == ClusterMode::Dynamic) {
-            if (slotMap_.mapVersion > 0) {
-                const SlotInfo& si = slotMap_.at(slot);
-                epoch = si.ownerEpoch;
-                if (si.primary == config_.id) role = "primary";
-                else if (si.hasReplica(config_.id)) role = "replica";
-                else role = "none";
-            } else {
-                role = "none";
-            }
-        }
-        const auto& bucket = config_.mode == ClusterMode::Dynamic
-                                 ? slotData_[static_cast<size_t>(slot)]
-                                 : data_[static_cast<size_t>(bucketOf(key))];
+        const auto& si = slotMap_.at(slot);
+        const auto epoch = si.ownerEpoch;
+        const std::string role = si.primary == config_.id ? "primary" : si.hasReplica(config_.id) ? "replica" : "none";
+        const auto& bucket = slotData_[slot];
         const auto it = bucket.find(key);
         if (it == bucket.end()) {
             return rpc::Reply::success(
@@ -758,52 +704,37 @@ rpc::Reply Node::handle(const std::string& method, const rpc::Strings& args) {
     }
 
     if (method == "gossip") {
-        if (config_.mode == ClusterMode::Dynamic && !args.empty() && args[0] == "v2") {
-            // ["v2", senderMapVer, (slot, ownerEpoch, key, val, del, writeEpoch, ts, origin)...]
-            if (args.size() < 2) return rpc::Reply::failure("bad dynamic gossip");
-            uint64_t senderMapVer = 0;
-            if (!parseU64(args[1], senderMapVer)) return rpc::Reply::failure("bad gossip mapVer");
-            uint64_t localVer = 0;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                localVer = slotMap_.mapVersion;
-            }
-            if (senderMapVer > localVer) refreshMapFromCoordinator();
-
+        // v2 carries map version, slot and ownership epoch for each entry.
+        if (args.size() < 2 || args[0] != "v2" || (args.size() - 2) % 8 != 0)
+            return rpc::Reply::failure("bad gossip frame");
+        uint64_t senderMapVer = 0;
+        if (!parseU64(args[1], senderMapVer)) return rpc::Reply::failure("bad gossip mapVer");
+        uint64_t localVer = 0;
+        {
             std::lock_guard<std::mutex> lock(mutex_);
-            for (size_t at = 2; at + 8 <= args.size(); at += 8) {
-                long long slot = -1;
-                uint64_t msgEpoch = 0;
-                uint64_t wEpoch = 0;
-                uint64_t ts = 0;
-                if (!parseInt(args[at], slot) || slot < 0 || slot >= kTotalSlots ||
-                    !parseU64(args[at + 1], msgEpoch) || !parseU64(args[at + 5], wEpoch) ||
-                    !parseU64(args[at + 6], ts)) {
-                    continue;
-                }
-                const SlotInfo& si = slotMap_.at(static_cast<int>(slot));
-                if (si.state == SlotState::Unavailable) continue;
-                if (!si.holds(config_.id)) continue;
-                if (msgEpoch != si.ownerEpoch || slotOf(args[at + 2]) != slot) continue; // reject stale epoch gossip
-                Entry e{args[at + 3], args[at + 4] == "1", wEpoch, ts, args[at + 7]};
-                mergeSlot(static_cast<int>(slot), args[at + 2], e);
-            }
-            return rpc::Reply::success();
+            localVer = slotMap_.mapVersion;
         }
+        if (senderMapVer > localVer) refreshMapFromCoordinator();
+
         std::lock_guard<std::mutex> lock(mutex_);
-        std::string key;
-        Entry e;
-        for (size_t at = 0; readEntry(args, at, key, e); at += kEntryFields) {
-            if (merge(key, e) && config_.rounds > 0) rumors_[key] = config_.rounds;
+        for (size_t at = 2; at + 8 <= args.size(); at += 8) {
+            long long slot = -1;
+            uint64_t msgEpoch = 0;
+            uint64_t wEpoch = 0;
+            uint64_t ts = 0;
+            if (!parseInt(args[at], slot) || slot < 0 || slot >= kTotalSlots ||
+                !parseU64(args[at + 1], msgEpoch) || !parseU64(args[at + 5], wEpoch) ||
+                !parseU64(args[at + 6], ts)) {
+                continue;
+            }
+            const SlotInfo& si = slotMap_.at(static_cast<int>(slot));
+            if (si.state == SlotState::Unavailable) continue;
+            if (!si.holds(config_.id)) continue;
+            if (msgEpoch != si.ownerEpoch || slotOf(args[at + 2]) != slot) continue; // reject stale epoch gossip
+            Entry e{args[at + 3], args[at + 4] == "1", wEpoch, ts, args[at + 7]};
+            mergeSlot(static_cast<int>(slot), args[at + 2], e);
         }
         return rpc::Reply::success();
-    }
-
-    if (method == "digest") {
-        std::lock_guard<std::mutex> lock(mutex_);
-        rpc::Strings out;
-        for (uint64_t d : digests_) out.push_back(hex64(d));
-        return rpc::Reply::success(out);
     }
 
     if (method == "digest-v2" && args.size() == 2) {
@@ -830,26 +761,6 @@ rpc::Reply Node::handle(const std::string& method, const rpc::Strings& args) {
         rpc::Strings out = {std::to_string(slotMap_.mapVersion)};
         for (uint64_t d : groupDigests) out.push_back(hex64(d));
         return rpc::Reply::success(out);
-    }
-
-    if (method == "sync") {
-        long long count = 0;
-        if (args.empty() || !parseInt(args[0], count) || count < 0 || static_cast<size_t>(count) + 1 > args.size()) {
-            return rpc::Reply::failure("bad sync request");
-        }
-        std::lock_guard<std::mutex> lock(mutex_);
-        rpc::Strings mine;
-        for (long long i = 1; i <= count; ++i) {
-            long long b = -1;
-            if (!parseInt(args[static_cast<size_t>(i)], b) || b < 0 || b >= kBuckets) {
-                return rpc::Reply::failure("bad bucket");
-            }
-            for (const auto& [key, e] : data_[static_cast<size_t>(b)]) appendEntry(mine, key, e);
-        }
-        std::string key;
-        Entry e;
-        for (size_t at = static_cast<size_t>(count) + 1; readEntry(args, at, key, e); at += kEntryFields) merge(key, e);
-        return rpc::Reply::success(mine);
     }
 
     if (method == "sync-v2") {
@@ -937,11 +848,6 @@ rpc::Reply Node::handle(const std::string& method, const rpc::Strings& args) {
     if (method == "stats") {
         const std::string hash = digestHash();
         std::lock_guard<std::mutex> lock(mutex_);
-        if (config_.mode == ClusterMode::Full) {
-            size_t entries = 0;
-            for (const auto& bucket : data_) entries += bucket.size();
-            return rpc::Reply::success({config_.id, std::to_string(live_), std::to_string(entries), hash});
-        }
         size_t entries = 0;
         size_t primaryKeys = 0;
         size_t replicaKeys = 0;
@@ -993,30 +899,6 @@ void Node::loop(int intervalMs, void (Node::*round)(std::unordered_map<std::stri
     }
 }
 
-void Node::gossipRound(std::unordered_map<std::string, rpc::Client>& clients) {
-    if (replicationPaused_.load()) return;
-    rpc::Strings items;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (auto it = rumors_.begin(); it != rumors_.end();) {
-            appendEntry(items, it->first, data_[static_cast<size_t>(bucketOf(it->first))][it->first]);
-            it = --it->second <= 0 ? rumors_.erase(it) : std::next(it);
-        }
-    }
-    if (items.empty() || config_.peers.empty()) return;
-    const int64_t now = steadyMs();
-    std::vector<std::string> targets;
-    for (const std::string& peer : config_.peers) {
-        if (skipUntil_[peer] <= now) targets.push_back(peer);
-    }
-    if (targets.empty()) targets = config_.peers;
-    std::shuffle(targets.begin(), targets.end(), rng());
-    targets.resize(std::min<size_t>(targets.size(), static_cast<size_t>(config_.fanout)));
-    for (const std::string& peer : targets) {
-        if (clientFor(clients, peer, 300).call("gossip", items).ioError) skipUntil_[peer] = steadyMs() + 2000;
-    }
-}
-
 void Node::gossipDynamic(std::unordered_map<std::string, rpc::Client>& clients) {
     if (replicationPaused_.load()) return;
     std::map<std::string, rpc::Strings> perTarget;
@@ -1048,33 +930,6 @@ void Node::gossipDynamic(std::unordered_map<std::string, rpc::Client>& clients) 
         if (skipUntil_[addr] > now) continue;
         if (clientFor(clients, addr, 300).call("gossip", items).ioError) skipUntil_[addr] = steadyMs() + 1000;
     }
-}
-
-void Node::syncRound(std::unordered_map<std::string, rpc::Client>& clients) {
-    if (replicationPaused_.load() || config_.peers.empty()) return;
-    const std::string& peer = config_.peers[rng()() % config_.peers.size()];
-    const rpc::Reply theirs = clientFor(clients, peer, 1000).call("digest");
-    if (!theirs.ok || theirs.values.size() != kBuckets) return;
-    rpc::Strings request = {""};
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (int b = 0; b < kBuckets; ++b) {
-            if (hex64(digests_[static_cast<size_t>(b)]) != theirs.values[static_cast<size_t>(b)]) {
-                request.push_back(std::to_string(b));
-            }
-        }
-        request[0] = std::to_string(request.size() - 1);
-        if (request.size() == 1) return;
-        for (size_t i = 1, n = request.size(); i < n; ++i) {
-            for (const auto& [key, e] : data_[std::stoul(request[i])]) appendEntry(request, key, e);
-        }
-    }
-    const rpc::Reply back = clientFor(clients, peer, 10000).call("sync", request);
-    if (!back.ok) return;
-    std::lock_guard<std::mutex> lock(mutex_);
-    std::string key;
-    Entry e;
-    for (size_t at = 0; readEntry(back.values, at, key, e); at += kEntryFields) merge(key, e);
 }
 
 void Node::syncDynamic(std::unordered_map<std::string, rpc::Client>& clients) {

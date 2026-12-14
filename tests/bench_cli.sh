@@ -18,5 +18,7 @@ for duration in 0 -1 nan inf 1abc; do
     expect_failure 2 --seconds "$duration"
 done
 expect_failure 2 --reads 1.1
+expect_failure 2 --mode full
+expect_failure 1 --mode dynamic --seconds 0.01
 expect_failure 1 --seconds 0.01
 echo "Benchmark CLI checks passed"

@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Run one foreground process per terminal, locally or across a LAN.
+set -euo pipefail
+
+usage() {
+    cat <<'HELP'
+Usage:
+  ./run lb [N] [LB_IP]              wait for N nodes (default 2)
+  ./run node I [LB_IP] [NODE_IP]    node nI on port 8000 + I
+  ./run kv [LB_IP] [COMMAND ...]    interactive client or one command
+Omit LB_IP for localhost. On a LAN, use the same LB IPv4 address everywhere.
+HELP
+}
+
+fail() { echo "$*" >&2; exit 2; }
+
+check_ip() {
+    local octet
+    [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ && $1 != 0.* ]] || fail "Expected an IPv4 address, got '$1'"
+    for octet in ${1//./ }; do
+        [[ $octet == 0 || $octet != 0* ]] && (( octet <= 255 )) || fail "Invalid IPv4 address: $1"
+    done
+}
+
+root="$(cd "$(dirname "$0")" && pwd)"
+build="${BUILD_DIR:-$root/build}"
+launch() {
+    [[ -x "$build/$1" ]] || fail "Build first: cmake -S . -B build && cmake --build build -j4"
+    local program=$1
+    shift
+    exec "$build/$program" "$@"
+}
+
+role="${1:-help}"
+if (( $# )); then shift; fi
+lb=127.0.0.1
+case "$role" in
+    lb)
+        count=2
+        if [[ ${1:-} != *.* && $# -gt 0 ]]; then count=$1; shift; fi
+        (( $# <= 1 )) || fail "Usage: ./run lb [N] [LB_IP]"
+        [[ $count =~ ^[1-9][0-9]{0,4}$ ]] && (( count >= 2 && count <= 16384 )) ||
+            fail "Use 2 to 16384 initial nodes with one replica"
+        lb=${1:-$lb}
+        check_ip "$lb"
+        launch kvlb --host "$lb" --expected-nodes "$count"
+        ;;
+    node)
+        (( $# >= 1 && $# <= 3 )) || fail "Usage: ./run node I [LB_IP] [NODE_IP]"
+        i=${1#n}
+        [[ $i =~ ^[1-9][0-9]{0,4}$ ]] && (( i <= 57535 )) || fail "Use a node number from 1 to 57535"
+        lb=${2:-$lb}
+        check_ip "$lb"
+        host=${3:-}
+        if [[ -z $host && $lb == 127.* ]]; then host=127.0.0.1; fi
+        if [[ -z $host ]]; then
+            # Pick the source IPv4 for this route even on multi-interface hosts.
+            host=$(ip -4 route get "$lb" 2>/dev/null | awk '{for (i=1;i<NF;i++) if ($i=="src") {print $(i+1); exit}}') || host=
+            [[ -n $host ]] || fail "Cannot detect node IP. Use ./run node $i $lb NODE_IP"
+        fi
+        check_ip "$host"
+        [[ $lb == 127.* || $host != 127.* ]] || fail "Use the node's LAN IP instead of loopback"
+        launch kvnode --id "n$i" --host "$host" --port "$((8000+i))" --lb "$lb:8000"
+        ;;
+    kv|client)
+        if [[ ${1:-} == *.* ]]; then lb=$1; shift; fi
+        check_ip "$lb"
+        launch kv --lb "$lb:8000" "$@"
+        ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac

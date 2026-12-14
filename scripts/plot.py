@@ -50,8 +50,8 @@ def plot_e1():
         for label, g in df.groupby("label", sort=False):
             ms = g["ms"].sort_values().reset_index(drop=True)
             ax.plot(ms, (ms.index + 1) / len(ms) * 100, label=label)
-    figure("e1_propagation_cdf.png", "E1. When does a node receive a write? (n = nodes, f = fanout)",
-           "Time since the write (ms)", "Node copies received (%)", cdf)
+    figure("e1_propagation_cdf.png", "E1. When does a replica receive a write? (n = nodes, r = replicas)",
+           "Time since the write (ms)", "Replica copies received (%)", cdf)
 
     last = df[df["rank"] == df.groupby("label")["rank"].transform("max")]  # the last node of each key
     g = last.groupby("label", sort=False)["ms"]
@@ -60,7 +60,7 @@ def plot_e1():
         ax.bar(g.median().index, g.median(), label="median")
         ax.errorbar(g.median().index, g.median(), yerr=[g.median() - g.min(), g.quantile(0.95) - g.median()],
                     fmt="none", color="black", capsize=4, label="min .. p95")
-    figure("e1_propagation_all.png", "E1. Time until every node has a write", "", "ms", bars)
+    figure("e1_propagation_all.png", "E1. Time until all replicas receive a write", "", "ms", bars)
 
 
 def plot_e2():
@@ -81,7 +81,7 @@ def plot_e3():
         for label, g in df.groupby("label", sort=False):
             if label.endswith("_r1"):
                 ax.plot(g["t_ms"] / 1000, g["keys"], label=f"sync every {label[1:].split('_')[0]} ms")
-    figure("e3_recovery.png", "E3. A node restarted empty catches up (anti-entropy)",
+    figure("e3_recovery.png", "E3. Slot recovery after a node restarts",
            "Time since restart (s)", "Keys on the restarted node", draw)
 
 
@@ -100,7 +100,7 @@ def plot_e5():
     df = read("e5_conflict.csv")
     if df is not None:
         figure("e5_conflict.png", "E5. 5 nodes write the same 10,000 keys at once",
-               "Run", "Time until all nodes agree (ms)", lambda ax: ax.bar(df["label"], df["converge_ms"]))
+               "Run", "Time until replicas agree with their primaries (ms)", lambda ax: ax.bar(df["label"], df["converge_ms"]))
 
 
 def main():

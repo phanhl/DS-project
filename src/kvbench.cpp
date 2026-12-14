@@ -3,13 +3,11 @@
 //   kvbench fill        --lb A --keys N [--clients C]
 //   kvbench load        --lb A --clients C --seconds S [--reads 0.5] [--keys N]
 //   kvbench stale       --lb A --delays 0,10,50,... [--samples N]
-//   kvbench propagation --nodes A,B,... [--keys N] [--lb A]
-//   kvbench recovery    --nodes A,B,... --node X [--lb A]
+//   kvbench propagation [--keys N] [--lb A]
+//   kvbench recovery    --node X [--lb A]
 //   kvbench conflict    --nodes A,B,... [--keys N] [--lb A]
 //
-// In dynamic mode (auto-detected from --lb or --mode dynamic), convergence checks
-// compare primary vs replica slot-digests on shared slots rather than requiring
-// identical full-cluster digests across every node.
+// Compare each primary and replica on their shared slots.
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -19,7 +17,6 @@
 #include <functional>
 #include <map>
 #include <random>
-#include <set>
 #include <thread>
 
 #include "options.h"
@@ -31,7 +28,7 @@ using namespace kv;
 namespace {
 
 struct Args {
-    std::string lb, label, out, node, delays, mode;
+    std::string lb, label, out, node, delays;
     std::vector<std::string> nodes;
     long long keys, clients, samples;
     size_t replicas = 0;
@@ -72,15 +69,7 @@ rpc::Strings stats(const std::string& node) {
     return r.ok && r.values.size() >= 4 ? r.values : rpc::Strings{};
 }
 
-bool isDynamicCluster(const Args& a) {
-    if (a.mode == "dynamic") return true;
-    if (a.mode == "full") return false;
-    if (a.lb.empty()) return false;
-    const rpc::Reply r = rpc::Client(a.lb, 500).call("cluster-status");
-    return r.ok;
-}
-
-bool convergedDynamic(const std::string& lb) {
+bool converged(const std::string& lb) {
     const rpc::Reply cs = rpc::Client(lb, 1000).call("cluster-status");
     if (!cs.ok || cs.values.size() < 4 || cs.values[0] != "OK") return false;
     const rpc::Reply gm = rpc::Client(lb, 1000).call("get-map");
@@ -108,24 +97,10 @@ bool convergedDynamic(const std::string& lb) {
     return true;
 }
 
-bool convergedFull(const std::vector<std::string>& nodes) {
-    std::set<std::string> digests;
-    for (const std::string& n : nodes) {
-        const rpc::Strings s = stats(n);
-        if (s.empty()) return false;
-        digests.insert(s[3]);
-    }
-    return digests.size() == 1;
-}
-
-bool converged(const Args& a) {
-    return isDynamicCluster(a) ? convergedDynamic(a.lb) : convergedFull(a.nodes);
-}
-
 double waitConverged(const Args& a, double timeoutMs = 60000) {
     const double start = nowMs();
     for (; nowMs() - start < timeoutMs; sleepMs(10)) {
-        if (converged(a)) return nowMs() - start;
+        if (converged(a.lb)) return nowMs() - start;
     }
     return -1;
 }
@@ -205,7 +180,6 @@ bool validRead(const rpc::Reply& r, const char* method) {
 }
 
 int stale(const Args& a) {
-    const bool dyn = a.mode == "dynamic";
     rpc::Client lb(a.lb);
     std::vector<std::string> rows;
     for (const std::string& d : split(a.delays, ',')) {
@@ -226,58 +200,44 @@ int stale(const Args& a) {
             const rpc::Reply r = lb.call("get", {key});
             if (!validRead(r, "get")) return 1;
             oldLb += (r.values[0] != "1" || r.values[1] != value);
-            if (dyn) {
-                std::string primary;
-                std::vector<std::string> replicas;
-                if (!locateCopies(lb, key, a.replicas, primary, replicas)) return 1;
-                for (const auto& addr : replicas) {
-                    const auto lr = rpc::Client(addr, 500).call("local-get", {key});
-                    if (!validRead(lr, "local-get")) return 1;
-                    ++replicaReads;
-                    oldRep += (lr.values[0] != "1" || lr.values[1] != value);
-                }
+            std::string primary;
+            std::vector<std::string> replicas;
+            if (!locateCopies(lb, key, a.replicas, primary, replicas)) return 1;
+            for (const auto& addr : replicas) {
+                const auto lr = rpc::Client(addr, 500).call("local-get", {key});
+                if (!validRead(lr, "local-get")) return 1;
+                ++replicaReads;
+                oldRep += (lr.values[0] != "1" || lr.values[1] != value);
             }
         }
         const double pctLb = 100.0 * static_cast<double>(oldLb) / static_cast<double>(a.samples);
-        if (dyn) {
-            const double pctRep = 100.0 * static_cast<double>(oldRep) / static_cast<double>(replicaReads);
-            rows.push_back(d + "," + std::to_string(a.samples) + "," + std::to_string(oldLb) + "," + fmt(pctLb) +
-                           "," + fmt(pctRep) + ",0");
-            std::printf("stale: delay %4lld ms -> LB %5.1f%%, replica local-get %5.1f%% stale (%lld replica reads)\n",
-                        delay, pctLb, pctRep, replicaReads);
-        } else {
-            rows.push_back(d + "," + std::to_string(a.samples) + "," + std::to_string(oldLb) + "," + fmt(pctLb));
-            std::printf("stale: delay %4lld ms -> %5.1f%% stale reads\n", delay, pctLb);
-        }
+        const double pctRep = 100.0 * static_cast<double>(oldRep) / static_cast<double>(replicaReads);
+        rows.push_back(d + "," + std::to_string(a.samples) + "," + std::to_string(oldLb) + "," + fmt(pctLb) +
+                       "," + fmt(pctRep) + ",0");
+        std::printf("stale: delay %4lld ms -> LB %5.1f%%, replica local-get %5.1f%% stale (%lld replica reads)\n",
+                    delay, pctLb, pctRep, replicaReads);
     }
-    writeRows(a, dyn ? "label,delay_ms,reads,stale,stale_pct,replica_stale_pct,rpc_errors"
-                     : "label,delay_ms,reads,stale,stale_pct",
-              rows);
+    writeRows(a, "label,delay_ms,reads,stale,stale_pct,replica_stale_pct,rpc_errors", rows);
     return 0;
 }
 
 int propagation(const Args& a) {
-    const bool dyn = a.mode == "dynamic";
     std::vector<rpc::Client> clients;
-    if (!dyn) for (const auto& n : a.nodes) clients.emplace_back(n);
     rpc::Client lb(a.lb);
     std::vector<std::string> rows;
     std::vector<double> last;
-    const char* method = dyn ? "local-get" : "get";
+    const char* method = "local-get";
 
     for (long long k = 0; k < a.keys; ++k) {
         const std::string key = "prop:" + std::to_string(wallMs()) + ":" + std::to_string(k);
-        if (dyn) {
-            std::string primary;
-            std::vector<std::string> replicas;
-            if (!locateCopies(lb, key, a.replicas, primary, replicas)) return 1;
-            clients.clear();
-            for (const auto& addr : replicas) clients.emplace_back(addr);
-        }
-        const size_t writer = dyn ? clients.size() : static_cast<size_t>(k) % clients.size();
-        const size_t expected = dyn ? clients.size() : clients.size() - 1;
+        std::string primary;
+        std::vector<std::string> replicas;
+        if (!locateCopies(lb, key, a.replicas, primary, replicas)) return 1;
+        clients.clear();
+        for (const auto& addr : replicas) clients.emplace_back(addr);
+        const size_t expected = clients.size();
         const double start = nowMs();
-        const auto put = (dyn ? lb : clients[writer]).call("put", {key, "v"});
+        const auto put = lb.call("put", {key, "v"});
         if (!put.ok) {
             std::fprintf(stderr, "propagation: put failed: %s\n", put.error.c_str());
             return 1;
@@ -286,7 +246,7 @@ int propagation(const Args& a) {
         std::vector<bool> has(clients.size(), false);
         while (seen.size() < expected && nowMs() - start < 30000) {
             for (size_t i = 0; i < clients.size(); ++i) {
-                if (i == writer || has[i]) continue;
+                if (has[i]) continue;
                 const auto r = clients[i].call(method, {key});
                 if (!validRead(r, method)) return 1;
                 if (r.values[0] == "1" && r.values[1] == "v") {
@@ -294,7 +254,7 @@ int propagation(const Args& a) {
                     seen.push_back(nowMs() - start);
                 }
             }
-            if (dyn && seen.size() < expected) sleepMs(2);
+            if (seen.size() < expected) sleepMs(2);
         }
         if (seen.size() != expected) {
             std::fprintf(stderr, "propagation: timeout for %s (%zu/%zu copies)\n", key.c_str(), seen.size(), expected);
@@ -319,8 +279,13 @@ int recovery(const Args& a) {
     bool done = false;
     double t = 0;
     while (!done && (t = nowMs() - start) < 60000) {
-        done = converged(a);
         const rpc::Strings s = stats(a.node);
+        // The rest of the cluster can converge before the restarted process
+        // joins. Wait for this node to own slots and for transfers to finish.
+        if (s.size() >= 12 && s[10] == "READY" && (s[7] != "0" || s[8] != "0")) {
+            const auto transfers = rpc::Client(a.lb, 1000).call("transfer-status");
+            done = transfers.ok && !transfers.values.empty() && transfers.values[0] == "IDLE" && converged(a.lb);
+        }
         keys = 0;
         if (!s.empty()) parseInt(s[1], keys);
         rows.push_back(fmt(t, 0) + "," + std::to_string(keys));
@@ -333,7 +298,6 @@ int recovery(const Args& a) {
 }
 
 int conflict(const Args& a) {
-    const bool dyn = isDynamicCluster(a);
     std::atomic<size_t> ready{0};
     std::atomic<long long> errors{0};
     runThreads(static_cast<long long>(a.nodes.size()), [&](long long i) {
@@ -355,34 +319,21 @@ int conflict(const Args& a) {
         return 1;
     }
     long long differ = 0;
-    if (dyn) {
-        rpc::Client lb(a.lb);
-        for (long long k = 0; k < a.keys; k += 10) {
-            const std::string key = "conflict:" + std::to_string(k);
-            std::string primary;
-            std::vector<std::string> replicas;
-            if (!locateCopies(lb, key, a.replicas, primary, replicas)) return 1;
-            const auto r1 = rpc::Client(primary).call("local-get", {key});
-            if (!validRead(r1, "local-get") || r1.values[0] != "1") return 1;
-            bool mismatch = false;
-            for (const auto& addr : replicas) {
-                const auto r2 = rpc::Client(addr).call("local-get", {key});
-                if (!validRead(r2, "local-get")) return 1;
-                mismatch |= r2.values[0] != "1" || r1.values[1] != r2.values[1];
-            }
-            differ += mismatch;
+    rpc::Client lb(a.lb);
+    for (long long k = 0; k < a.keys; k += 10) {
+        const std::string key = "conflict:" + std::to_string(k);
+        std::string primary;
+        std::vector<std::string> replicas;
+        if (!locateCopies(lb, key, a.replicas, primary, replicas)) return 1;
+        const auto r1 = rpc::Client(primary).call("local-get", {key});
+        if (!validRead(r1, "local-get") || r1.values[0] != "1") return 1;
+        bool mismatch = false;
+        for (const auto& addr : replicas) {
+            const auto r2 = rpc::Client(addr).call("local-get", {key});
+            if (!validRead(r2, "local-get")) return 1;
+            mismatch |= r2.values[0] != "1" || r1.values[1] != r2.values[1];
         }
-    } else {
-        std::vector<rpc::Client> clients;
-        for (const std::string& n : a.nodes) clients.emplace_back(n);
-        for (long long k = 0; k < a.keys; k += 10) {
-            std::set<std::string> values;
-            for (rpc::Client& c : clients) {
-                const rpc::Reply r = c.call("get", {"conflict:" + std::to_string(k)});
-                values.insert(r.ok ? r.values[1] : "?");
-            }
-            differ += values.size() > 1;
-        }
+        differ += mismatch;
     }
     std::printf("conflict: converged after %.0f ms, %lld sampled keys still differ\n", ms, differ);
     writeRows(a, "label,keys,converge_ms,keys_differing",
@@ -400,7 +351,6 @@ int main(int argc, char** argv) {
     const Options o(argc, argv, 2);
     Args a{};
     a.lb = o.text("--lb", "127.0.0.1:8000");
-    a.mode = o.text("--mode");
     a.nodes = split(o.text("--nodes"), ',');
     a.node = o.text("--node");
     a.label = o.text("--label");
@@ -425,10 +375,7 @@ int main(int argc, char** argv) {
         }
         return load(a);
     }
-    // Pin the mode for the run. A transient failure must not switch the
-    // benchmark to a different placement model halfway through a measurement.
-    a.mode = isDynamicCluster(a) ? "dynamic" : "full";
-    if (a.mode == "dynamic" && (cmd == "stale" || cmd == "propagation" || cmd == "conflict")) {
+    if (cmd == "stale" || cmd == "propagation" || cmd == "conflict") {
         const auto status = rpc::Client(a.lb).call("cluster-status");
         long long count = 0;
         if (!status.ok || status.values.size() < 4 || !parseInt(status.values[2], count) || count < 0) {
@@ -442,8 +389,11 @@ int main(int argc, char** argv) {
         a.replicas = static_cast<size_t>(count);
     }
     if (cmd == "stale") return stale(a);
-    if ((cmd == "conflict" || ((cmd == "propagation" || cmd == "recovery") && a.mode == "full")) &&
-        a.nodes.size() < 2) {
+    if (cmd == "recovery" && a.node.empty()) {
+        std::fprintf(stderr, "recovery needs --node HOST:PORT\n");
+        return 2;
+    }
+    if (cmd == "conflict" && a.nodes.size() < 2) {
         std::fprintf(stderr, "%s needs --nodes A,B,...\n", cmd.c_str());
         return 2;
     }

@@ -3,11 +3,11 @@
 //   kv put KEY VALUE         write (through the load balancer)
 //   kv get KEY               read
 //   kv del KEY               delete
-//   kv locate KEY            show slot, primary, replica, epoch (dynamic mode)
+//   kv locate KEY            show slot, primary, replica, epoch
 //   kv local-get NODE KEY    read directly from NODE's local RAM without forwarding
-//   kv status                cluster status (auto-detects full vs dynamic mode)
-//   kv transfer-status       migration progress and history (dynamic mode)
-//   kv leave NODE_ID         gracefully drain and remove a node (dynamic mode)
+//   kv status                cluster status
+//   kv transfer-status       migration progress and history
+//   kv leave NODE_ID         gracefully drain and remove a node
 //   kv                       no command: interactive prompt ("> "), type "help"
 //
 // --lb HOST:PORT picks the load balancer (default 127.0.0.1:8000);
@@ -17,8 +17,6 @@
 
 #include <cstdio>
 #include <iostream>
-#include <map>
-#include <set>
 #include <sstream>
 
 #include "options.h"
@@ -33,7 +31,7 @@ const char* const kHelp =
     "  put KEY VALUE        write KEY (the value is the rest of the line)\n"
     "  get KEY              read KEY; prints value and routing/role metadata\n"
     "  del KEY              delete KEY\n"
-    "  locate KEY           show slot, primary, replica, epoch (dynamic mode)\n"
+    "  locate KEY           show slot, primary, replica, epoch\n"
     "  local-get NODE KEY   read KEY from NODE's local RAM (id like n4 or host:port)\n"
     "  status               cluster membership, slots, keys, health\n"
     "  transfer-status      show active and recent slot migrations\n"
@@ -46,43 +44,31 @@ int fail(const rpc::Reply& r) {
     return 1;
 }
 
-int put(rpc::Client& target, const std::string& key, const std::string& value) {
-    const rpc::Reply r = target.call("put", {key, value});
+int writeResult(const rpc::Reply& r) {
     if (!r.ok) return fail(r);
-    if (r.values.size() >= 6) {
-        std::printf("OK (via %s, served %s, slot %s, role %s, epoch %s, req %s)\n", r.values[1].c_str(),
-                    r.values[0].c_str(), r.values[2].c_str(), r.values[3].c_str(), r.values[4].c_str(),
-                    r.values[5].c_str());
-    } else {
-        std::printf("OK (node %s)\n", r.values[0].c_str());
-    }
+    if (r.values.size() < 6) return fail(rpc::Reply::failure("bad write reply"));
+    std::printf("OK (via %s, served %s, slot %s, role %s, epoch %s, req %s)\n", r.values[1].c_str(),
+                r.values[0].c_str(), r.values[2].c_str(), r.values[3].c_str(), r.values[4].c_str(),
+                r.values[5].c_str());
     return 0;
 }
 
+int put(rpc::Client& target, const std::string& key, const std::string& value) {
+    return writeResult(target.call("put", {key, value}));
+}
+
 int del(rpc::Client& target, const std::string& key) {
-    const rpc::Reply r = target.call("delete", {key});
-    if (!r.ok) return fail(r);
-    if (r.values.size() >= 6) {
-        std::printf("OK (via %s, served %s, slot %s, role %s, epoch %s, req %s)\n", r.values[1].c_str(),
-                    r.values[0].c_str(), r.values[2].c_str(), r.values[3].c_str(), r.values[4].c_str(),
-                    r.values[5].c_str());
-    } else {
-        std::printf("OK (node %s)\n", r.values[0].c_str());
-    }
-    return 0;
+    return writeResult(target.call("delete", {key}));
 }
 
 int get(rpc::Client& target, const std::string& key) {
     const rpc::Reply r = target.call("get", {key});
     if (!r.ok) return fail(r);
+    if (r.values.size() < 8) return fail(rpc::Reply::failure("bad get reply"));
     const char* val = (r.values[0] == "1") ? r.values[1].c_str() : "(nil)";
-    if (r.values.size() >= 8) {
-        std::printf("%s   (via %s, served %s, slot %s, role %s, epoch %s, req %s)\n", val, r.values[3].c_str(),
-                    r.values[2].c_str(), r.values[4].c_str(), r.values[5].c_str(), r.values[6].c_str(),
-                    r.values[7].c_str());
-    } else {
-        std::printf("%s   (node %s)\n", val, r.values[2].c_str());
-    }
+    std::printf("%s   (via %s, served %s, slot %s, role %s, epoch %s, req %s)\n", val, r.values[3].c_str(),
+                r.values[2].c_str(), r.values[4].c_str(), r.values[5].c_str(), r.values[6].c_str(),
+                r.values[7].c_str());
     return 0;
 }
 
@@ -109,13 +95,6 @@ std::string resolveNodeAddr(const std::string& lb, const std::string& nodeOrAddr
     if (cs.ok && cs.values.size() >= 4) {
         for (size_t i = 4; i + 6 < cs.values.size(); i += 7) {
             if (cs.values[i] == nodeOrAddr) return cs.values[i + 1];
-        }
-    }
-    const rpc::Reply nodes = rpc::Client(lb, 1000).call("nodes");
-    if (nodes.ok) {
-        for (size_t i = 0; i + 1 < nodes.values.size(); i += 2) {
-            const rpc::Reply s = rpc::Client(nodes.values[i], 500).call("stats");
-            if (s.ok && !s.values.empty() && s.values[0] == nodeOrAddr) return nodes.values[i];
         }
     }
     return "";
@@ -203,51 +182,9 @@ int statusDynamic(const rpc::Reply& cs, const std::string& lb) {
 
 int status(const std::string& lb) {
     const rpc::Reply cs = rpc::Client(lb, 1000).call("cluster-status");
-    if (cs.ok && cs.values.size() >= 4) return statusDynamic(cs, lb);
-
-    const rpc::Reply reply = rpc::Client(lb).call("nodes");
-    if (!reply.ok) return fail(reply);
-    const rpc::Strings& nodes = reply.values;
-    std::set<std::string> digests;
-    std::map<std::string, std::vector<std::string>> byId;
-    size_t reachable = 0;
-    std::printf("%-22s%-7s%-6s%8s  %s\n", "node", "state", "id", "keys", "digest");
-    for (size_t i = 0; i + 1 < nodes.size(); i += 2) {
-        const std::string& addr = nodes[i];
-        const rpc::Reply s = rpc::Client(addr, 1000).call("stats");
-        if (!s.ok || s.values.size() < 4) {
-            std::printf("%-22s%-7s%-6s%8s  %s\n", addr.c_str(), "DOWN", "-", "-", "no answer within 1 s");
-            continue;
-        }
-        ++reachable;
-        digests.insert(s.values[3]);
-        byId[s.values[0]].push_back(addr);
-        std::printf("%-22s%-7s%-6s%8s  %s%s\n", addr.c_str(), "up", s.values[0].c_str(), s.values[1].c_str(),
-                    s.values[3].c_str(), nodes[i + 1] == "1" ? "" : "  (the LB still sees it as down)");
-    }
-    const size_t total = nodes.size() / 2;
-    std::string duplicates;
-    for (const auto& [id, addrs] : byId) {
-        if (addrs.size() < 2) continue;
-        std::string list;
-        for (const std::string& a : addrs) list += (list.empty() ? "" : ", ") + a;
-        duplicates += "ERROR: id " + id + " is used by " + std::to_string(addrs.size()) + " nodes (" + list +
-                      "): give every node its own --id\n";
-    }
-    if (reachable == 0) {
-        std::printf("no node is reachable\n");
-        return 1;
-    }
-    std::printf("%zu of %zu nodes reachable", reachable, total);
-    if (!duplicates.empty()) {
-        std::printf("\n%s", duplicates.c_str());
-        return 1;
-    }
-    if (reachable == 1) std::printf("\n");
-    else if (digests.size() == 1) std::printf("; all %zu hold the same data\n", reachable);
-    else std::printf("; not in sync yet: %zu different versions of the data (normal right after a write: run status again)\n",
-                     digests.size());
-    return 0;
+    if (!cs.ok) return fail(cs);
+    if (cs.values.size() < 4) return fail(rpc::Reply::failure("bad cluster-status reply"));
+    return statusDynamic(cs, lb);
 }
 
 int leaveNode(const std::string& lb, const std::string& nodeId) {
